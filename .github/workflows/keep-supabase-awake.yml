@@ -1,27 +1,33 @@
-# Supabase pauses free projects after 7 days with little activity.
-# This makes one small database request every day so the live site stays up.
+# Supabase pauses free projects that see too little real database use in a week.
+# Every 6 hours this signs in as the live site's demo account (the login shown in
+# the README) and reads real rows, the same way the app does.
 name: Keep Supabase awake
 
 on:
   schedule:
-    - cron: "17 14 * * *" # every day at 14:17 UTC
+    - cron: "17 */6 * * *" # every 6 hours
   workflow_dispatch: # lets you run it by hand from the Actions tab
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Make one small database request
+      - name: Sign in and read from the database
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" \
-            "$SUPABASE_URL/rest/v1/companies?select=id&limit=1" \
-            -H "apikey: $SUPABASE_PUBLISHABLE_KEY")
-          echo "Supabase answered with HTTP $status"
-          # 200 = answered; 401/403 = answered but refused (row-level security). Both reach the database.
-          case "$status" in
-            2*|401|403) echo "OK" ;;
-            *) echo "Supabase did not answer properly"; exit 1 ;;
-          esac
+          set -euo pipefail
+          token=$(curl -sf -X POST "$SUPABASE_URL/auth/v1/token?grant_type=password" \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H "Content-Type: application/json" \
+            -d '{"email":"recruiter@globex.test","password":"rotto-assessment"}' | jq -r .access_token)
+          if [ -z "$token" ] || [ "$token" = "null" ]; then echo "Sign-in failed"; exit 1; fi
+
+          company=$(curl -sf "$SUPABASE_URL/rest/v1/companies?select=id" \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H "Authorization: Bearer $token")
+          searches=$(curl -sf "$SUPABASE_URL/rest/v1/searches?select=id&limit=5" \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" -H "Authorization: Bearer $token")
+          echo "Company: $company"
+          echo "Recent searches read: $(echo "$searches" | jq length)"
+          if [ "$(echo "$company" | jq length)" -lt 1 ]; then echo "Read no rows"; exit 1; fi
+          echo "OK"
